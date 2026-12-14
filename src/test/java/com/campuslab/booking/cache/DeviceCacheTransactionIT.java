@@ -37,7 +37,7 @@ class DeviceCacheTransactionIT {
     void evictsOnlyAfterDeviceUpdateCommits() {
         LabDevice device = devices.create("TX-" + UUID.randomUUID(), "练习设备", "A 室");
         long id = device.getId();
-        String key = "lab:practice:device:detail:" + id;
+        String key = DeviceCache.key(id);
         TransactionTemplate transaction = new TransactionTemplate(transactionManager);
 
         try {

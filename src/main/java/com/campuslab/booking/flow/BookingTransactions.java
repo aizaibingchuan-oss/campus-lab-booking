@@ -1,55 +1,72 @@
 package com.campuslab.booking.flow;
 
-import com.campuslab.booking.mapper.BookingMapper;
 import com.campuslab.booking.entity.LabBooking;
+import com.campuslab.booking.entity.LabSlot;
+import com.campuslab.booking.mapper.BookingMapper;
+import com.campuslab.booking.observability.BookingMetrics;
 import com.campuslab.booking.store.Models.Command;
+import com.campuslab.booking.store.Models.Event;
 import com.campuslab.booking.store.Models.Mode;
 import com.campuslab.booking.store.Models.Request;
-import com.campuslab.booking.entity.LabSlot;
 import com.campuslab.booking.store.Models.Status;
 import com.campuslab.booking.web.ApiProblem;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-/** MySQL 事务边界。普通请求直接调用此类，热门请求由消息消费者调用。 */
+import java.util.List;
+
+/** MySQL 事务边界：无物理外键，按 requestId 幂等账本 + remain_quota 条件更新 + uk_active_booking 唯一约束兜底。 */
 @Service
 public class BookingTransactions {
     private final BookingMapper store;
+    private final BookingMetrics metrics;
 
-    public BookingTransactions(BookingMapper store) {
+    public BookingTransactions(BookingMapper store, BookingMetrics metrics) {
         this.store = store;
+        this.metrics = metrics;
     }
 
     @Transactional
     public Request confirm(Command command) {
-        // 先锁时段再写带时段外键的账本，避免多个请求拿着共享外键锁同时升级。
-        LabSlot slot = store.lockSlot(command.slotId());
-        if (slot == null) {
-            throw ApiProblem.missing("SLOT_NOT_FOUND");
+        long startNanos = System.nanoTime();
+        try {
+            LabSlot slot = store.findSlot(command.slotId());
+            if (slot == null) {
+                throw ApiProblem.missing("SLOT_NOT_FOUND");
+            }
+            long now = System.currentTimeMillis();
+            Request request = lockRequest(command, now);
+            if (request.status() != Status.PROCESSING) {
+                return request;
+            }
+            if (command.submittedAt() < slot.opensAt() || now >= slot.endsAt()) {
+                return fail(request, slot, "BOOKING_WINDOW_CLOSED", now);
+            }
+            if (store.hasActive(slot.id(), command.userId()) > 0) {
+                return fail(request, slot, "ALREADY_BOOKED", now);
+            }
+            if (store.decrement(slot.id()) == 0) {
+                return fail(request, slot, "SOLD_OUT", now);
+            }
+            long deadline = Math.min(slot.endsAt(), Math.max(now, slot.startsAt()) + slot.checkInGraceMs());
+            try {
+                store.insertBooking(command.requestId(), slot.id(), command.userId(), deadline);
+            } catch (DuplicateKeyException conflict) {
+                // 并发下同一用户携带不同幂等键同时通过 hasActive 时，由 uk_active_booking 唯一索引兜底并回补库存。
+                store.increment(slot.id());
+                return fail(request, slot, "ALREADY_BOOKED", now);
+            }
+            return record(request, slot, Status.CONFIRMED, store.lastId(), null, now, true);
+        } finally {
+            metrics.recordConfirmDbLatency(System.nanoTime() - startNanos);
         }
-        long now = System.currentTimeMillis();
-        Request request = lockRequest(command, now);
-        if (request.status() != Status.PROCESSING) {
-            return request;
-        }
-        if (command.submittedAt() < slot.opensAt() || now >= slot.endsAt()) {
-            return fail(request, slot, "BOOKING_WINDOW_CLOSED", now);
-        }
-        if (store.hasActive(slot.id(), command.userId()) > 0) {
-            return fail(request, slot, "ALREADY_BOOKED", now);
-        }
-        if (store.decrement(slot.id()) == 0) {
-            return fail(request, slot, "SOLD_OUT", now);
-        }
-        long deadline = Math.min(slot.endsAt(), Math.max(now, slot.startsAt()) + slot.checkInGraceMs());
-        store.insertBooking(command.requestId(), slot.id(), command.userId(), deadline);
-        return record(request, slot, Status.CONFIRMED, store.lastId(), null, now, true);
     }
 
     @Transactional
     public void failStalled(Command command) {
         long now = System.currentTimeMillis();
-        LabSlot slot = store.lockSlot(command.slotId());
+        LabSlot slot = store.findSlot(command.slotId());
         if (slot == null) {
             return;
         }
@@ -75,13 +92,26 @@ public class BookingTransactions {
         changeBooking(bookingId, userId, Status.NO_SHOW, now);
     }
 
+    /** 短事务批量认领到期 Outbox 事件，利用 MySQL 8 FOR UPDATE SKIP LOCKED 支持多实例并发发布。 */
+    @Transactional
+    public List<Event> claimDueOutbox(long now, long leaseUntil, int batchSize) {
+        List<Event> events = store.lockDueEvents(now, batchSize);
+        for (Event event : events) {
+            store.leaseEvent(event.id(), leaseUntil);
+        }
+        return events;
+    }
+
     private LabBooking changeBooking(long id, long userId, Status target, long now) {
         LabBooking found = store.booking(id);
         if (found == null || found.userId() != userId) {
             throw ApiProblem.missing("BOOKING_NOT_FOUND");
         }
-        // 和确认使用相同的时段、账本、预约锁顺序，避免锁顺序反转。
-        LabSlot slot = store.lockSlot(found.slotId());
+        LabSlot slot = store.findSlot(found.slotId());
+        if (slot == null) {
+            throw ApiProblem.missing("SLOT_NOT_FOUND");
+        }
+        // 统一先锁账本、再锁预约记录、最后按条件更新时段余量，与 confirm() 无环形锁依赖。
         Request request = store.lockRequest(found.requestId());
         LabBooking current = store.lockBooking(id);
         if (current.status() == target || target == Status.NO_SHOW
@@ -104,7 +134,6 @@ public class BookingTransactions {
             throw new IllegalStateException("Cannot restore a slot with full quota");
         }
         record(request, slot, target, id, null, now, true);
-        // 该方法已经查过同一行，直接用锁内字段构造回包。
         return new LabBooking(id, current.requestId(), current.slotId(), current.userId(),
                 target, current.checkInDeadline());
     }

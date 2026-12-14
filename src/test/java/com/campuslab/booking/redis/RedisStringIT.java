@@ -25,7 +25,7 @@ class RedisStringIT {
     @Test
     void writesAndReadsStringWithExpiration() {
         // 每次测试使用新 key，方便在客户端按前缀筛选，也避免覆盖其他练习数据。
-        String key = "lab:practice:step23:device:" + UUID.randomUUID();
+        String key = "lab:booking:it:device:" + UUID.randomUUID();
         String deviceCode = "LAB-001";
         Duration lifetime = Duration.ofMinutes(5);
 

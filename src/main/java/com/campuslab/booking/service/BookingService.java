@@ -1,6 +1,7 @@
 package com.campuslab.booking.service;
 
 import com.campuslab.booking.dto.BookingReceipt;
+import com.campuslab.booking.dto.PageResult;
 import com.campuslab.booking.entity.LabBooking;
 import com.campuslab.booking.flow.BookingTransactions;
 import com.campuslab.booking.flow.ReservationService;
@@ -11,7 +12,7 @@ import org.springframework.stereotype.Service;
 import java.util.List;
 import java.util.UUID;
 
-/** 普通、热门预约共用前面课程的回执结构。 */
+/** 预约应用层服务：整合预约提交、状态查询、取消、签到、个人历史列表与站内通知。 */
 @Service
 public class BookingService {
     private final ReservationService reservations;
@@ -38,6 +39,15 @@ public class BookingService {
 
     public BookingReceipt checkIn(long bookingId, long userId) {
         return receipt(transactions.checkIn(bookingId, userId));
+    }
+
+    public PageResult<LabBooking> myBookings(long userId, int page, int size) {
+        int safePage = Math.max(1, page);
+        int safeSize = Math.min(100, Math.max(1, size));
+        int offset = (safePage - 1) * safeSize;
+        long total = bookings.countUserBookings(userId);
+        List<LabBooking> items = total == 0 ? List.of() : bookings.userBookings(userId, safeSize, offset);
+        return new PageResult<>(safePage, safeSize, total, items);
     }
 
     public List<Notice> notices(long userId) {

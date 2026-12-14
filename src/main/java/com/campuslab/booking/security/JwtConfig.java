@@ -16,22 +16,21 @@ import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 
-/** HS256 使用同一把密钥签发和验签，密钥由服务端持有。 */
+/** HS256 对称签名密钥配置：生产通过环境变量注入固定 32+ 字节密钥，本地缺省自动生成。 */
 @Configuration
 public class JwtConfig {
-    static final String ISSUER = "campus-lab-booking-practice";
+    static final String ISSUER = "campus-lab-booking";
 
     @Bean
-    SecretKey jwtSigningKey(@Value("${LAB_PRACTICE_JWT_SECRET:}") String configuredSecret) {
+    SecretKey jwtSigningKey(@Value("${lab.jwt-secret:}") String configuredSecret) {
         byte[] keyBytes;
         if (configuredSecret.isBlank()) {
-            // 方便本机跟练，每次应用启动时生成一把随机密钥。
             keyBytes = new byte[32];
             new SecureRandom().nextBytes(keyBytes);
         } else {
             keyBytes = configuredSecret.getBytes(StandardCharsets.UTF_8);
             if (keyBytes.length < 32) {
-                throw new IllegalArgumentException("LAB_PRACTICE_JWT_SECRET 必须至少为 32 字节");
+                throw new IllegalArgumentException("LAB_JWT_SECRET 必须至少为 32 字节");
             }
         }
         return new SecretKeySpec(keyBytes, "HmacSHA256");

@@ -16,7 +16,7 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
-/** 第 14 步实验，读取正常令牌，然后修改角色字段并验证原签名失效。 */
+/** JWT 签发、声明解析与篡改验签失败集成测试。 */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE)
 class JwtTokenIT {
     @Autowired

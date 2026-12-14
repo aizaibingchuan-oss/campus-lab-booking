@@ -1,0 +1,7 @@
+.git
+.idea
+.runtime
+target
+reports
+scripts
+*.md

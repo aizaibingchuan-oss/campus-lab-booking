@@ -8,7 +8,7 @@ import org.springframework.boot.test.context.SpringBootTest;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 
-/** 对本机练习库做一次真实查询。IT 是 Integration Test，使用 -Dtest=DeviceMapperIT 单独执行。 */
+/** 设备 Mapper 真实库查询集成测试。 */
 @SpringBootTest(
         webEnvironment = SpringBootTest.WebEnvironment.NONE,
         // 在这条测试里打印真实 SQL 和参数，便于和上一节手写的查询对照。

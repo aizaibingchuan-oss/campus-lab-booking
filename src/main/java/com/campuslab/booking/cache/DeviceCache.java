@@ -1,6 +1,7 @@
 package com.campuslab.booking.cache;
 
 import com.campuslab.booking.entity.LabDevice;
+import com.campuslab.booking.observability.BookingMetrics;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
@@ -14,71 +15,80 @@ import org.springframework.transaction.event.TransactionalEventListener;
 import java.time.Duration;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.function.Supplier;
 
-/** 设备详情缓存。Redis 保存设备 JSON，也用短期空值记录查无此设备。 */
+/**
+ * 设备详情缓存：
+ * 1. 防穿透：查无此设备写入短期空值（15s + 随机抖动）；
+ * 2. 防雪崩：正常缓存 TTL 叠加随机抖动（120s + 0~30s）；
+ * 3. 防击穿：按 deviceId 细粒度单飞互斥重建（Double-Check），避免热点过期瞬间打穿 MySQL；
+ * 4. 一致性：通过 @TransactionalEventListener(AFTER_COMMIT) 在事务提交后精准删缓存；
+ * 5. 高可用：Redis 异常时静默降级回源 MySQL。
+ */
 @Component
 public class DeviceCache {
     private static final Logger LOG = LoggerFactory.getLogger(DeviceCache.class);
-    private static final Duration DETAIL_TTL = Duration.ofMinutes(2);
-    private static final Duration MISSING_TTL = Duration.ofSeconds(15);
+    private static final long DETAIL_BASE_SECONDS = 120;
+    private static final long DETAIL_JITTER_SECONDS = 30;
+    private static final long MISSING_BASE_SECONDS = 15;
+    private static final long MISSING_JITTER_SECONDS = 5;
     private static final String MISSING_VALUE = "";
 
     private final StringRedisTemplate redis;
     private final ObjectMapper json;
+    private final BookingMetrics metrics;
+    private final ConcurrentHashMap<Long, Object> singleflightLocks = new ConcurrentHashMap<>();
     private final LongAdder hits = new LongAdder();
     private final LongAdder emptyHits = new LongAdder();
     private final LongAdder databaseReads = new LongAdder();
     private final LongAdder redisErrors = new LongAdder();
 
-    public DeviceCache(StringRedisTemplate redis, ObjectMapper json) {
+    public DeviceCache(StringRedisTemplate redis, ObjectMapper json, BookingMetrics metrics) {
         this.redis = redis;
         this.json = json;
+        this.metrics = metrics;
     }
 
     public LabDevice getOrLoad(long id, Supplier<LabDevice> loadFromDatabase) {
         String key = key(id);
-        try {
-            String cached = redis.opsForValue().get(key);
-            // Redis 里有这个 key，空字符串表示 MySQL 最近确认过设备不存在。
-            if (MISSING_VALUE.equals(cached)) {
-                emptyHits.increment();
-                LOG.debug("设备详情缓存空值命中，设备 {}", id);
-                return null;
-            }
-            if (cached != null) {
-                // 命中后把 JSON 转回 Java 对象，直接返回给 Service。
-                LabDevice device = json.readValue(cached, LabDevice.class);
-                if (device != null && Objects.equals(device.getId(), id)) {
-                    hits.increment();
-                    LOG.debug("设备详情缓存命中，设备 {}", id);
-                    return device;
-                }
-            }
-        } catch (DataAccessException error) {
-            // Redis 连不上时仍可查数据库，本次也跳过回填。
-            LOG.debug("设备详情缓存读取失败，改查 MySQL，设备 {}", id, error);
-            redisErrors.increment();
+        CacheLookup first = readCache(id, key);
+        if (first.resolved) {
+            return first.device;
+        }
+        if (first.redisFailed) {
             return readFromDatabase(loadFromDatabase);
-        } catch (JsonProcessingException error) {
-            redisErrors.increment();
-            // 缓存内容解析失败时重新查库，用实际查询结果覆盖旧值。
-            LOG.debug("设备详情缓存 JSON 无法解析，设备 {}", id, error);
         }
 
-        LOG.debug("设备详情回源 MySQL，设备 {}", id);
-        LabDevice device = readFromDatabase(loadFromDatabase);
+        // 细粒度单飞锁：同一设备热点缓存过期时，仅放行一个线程回源重建，其余并发线程二次检查缓存即可命中。
+        Object lock = singleflightLocks.computeIfAbsent(id, k -> new Object());
         try {
-            // 查无此设备也回填，但用更短的 TTL，便于很快重新确认。
-            String value = device == null ? MISSING_VALUE : json.writeValueAsString(device);
-            Duration ttl = device == null ? MISSING_TTL : DETAIL_TTL;
-            redis.opsForValue().set(key, value, ttl);
-        } catch (DataAccessException | JsonProcessingException error) {
-            redisErrors.increment();
-            LOG.debug("设备详情缓存回填失败，设备 {}", id, error);
+            synchronized (lock) {
+                CacheLookup second = readCache(id, key);
+                if (second.resolved) {
+                    return second.device;
+                }
+                if (second.redisFailed) {
+                    return readFromDatabase(loadFromDatabase);
+                }
+
+                LOG.debug("设备详情回源 MySQL，设备 {}", id);
+                LabDevice device = readFromDatabase(loadFromDatabase);
+                try {
+                    String value = device == null ? MISSING_VALUE : json.writeValueAsString(device);
+                    Duration ttl = device == null ? jitteredMissingTtl() : jitteredDetailTtl();
+                    redis.opsForValue().set(key, value, ttl);
+                } catch (DataAccessException | JsonProcessingException error) {
+                    recordRedisError();
+                    LOG.debug("设备详情缓存回填失败，设备 {}", id, error);
+                }
+                return device;
+            }
+        } finally {
+            singleflightLocks.remove(id, lock);
         }
-        return device;
     }
 
     /** 写事务成功提交后才清缓存，回滚时保留原来的缓存。 */
@@ -88,7 +98,7 @@ public class DeviceCache {
             redis.delete(key(event.id()));
             LOG.debug("设备写入已提交，设备详情缓存已失效，设备 {}", event.id());
         } catch (DataAccessException error) {
-            redisErrors.increment();
+            recordRedisError();
             LOG.warn("设备 {} 缓存删除失败，等待 TTL 到期", event.id(), error);
         }
     }
@@ -98,15 +108,62 @@ public class DeviceCache {
                 "databaseReads", databaseReads.sum(), "redisErrors", redisErrors.sum());
     }
 
+    private CacheLookup readCache(long id, String key) {
+        try {
+            String cached = redis.opsForValue().get(key);
+            if (MISSING_VALUE.equals(cached)) {
+                emptyHits.increment();
+                metrics.recordCacheEvent("empty_hit");
+                return CacheLookup.resolved(null);
+            }
+            if (cached != null) {
+                LabDevice device = json.readValue(cached, LabDevice.class);
+                if (device != null && Objects.equals(device.getId(), id)) {
+                    hits.increment();
+                    metrics.recordCacheEvent("hit");
+                    return CacheLookup.resolved(device);
+                }
+            }
+            return CacheLookup.miss();
+        } catch (DataAccessException error) {
+            LOG.debug("设备详情缓存读取失败，降级直查 MySQL，设备 {}", id, error);
+            recordRedisError();
+            return CacheLookup.redisFailure();
+        } catch (JsonProcessingException error) {
+            recordRedisError();
+            LOG.debug("设备详情缓存 JSON 解析失败，重新回源，设备 {}", id, error);
+            return CacheLookup.miss();
+        }
+    }
+
     private LabDevice readFromDatabase(Supplier<LabDevice> loadFromDatabase) {
         databaseReads.increment();
+        metrics.recordCacheEvent("db_read");
         return loadFromDatabase.get();
     }
 
-    private String key(long id) {
-        return "lab:practice:device:detail:" + id;
+    private void recordRedisError() {
+        redisErrors.increment();
+        metrics.recordCacheEvent("redis_error");
     }
 
-    public record DeviceChanged(long id) {
+    private static Duration jitteredDetailTtl() {
+        return Duration.ofSeconds(DETAIL_BASE_SECONDS + ThreadLocalRandom.current().nextLong(DETAIL_JITTER_SECONDS + 1));
     }
+
+    private static Duration jitteredMissingTtl() {
+        return Duration.ofSeconds(MISSING_BASE_SECONDS + ThreadLocalRandom.current().nextLong(MISSING_JITTER_SECONDS + 1));
+    }
+
+    public static String key(long id) {
+        return "lab:booking:device:detail:" + id;
+    }
+
+    private record CacheLookup(boolean resolved, boolean redisFailed, LabDevice device) {
+        static CacheLookup resolved(LabDevice device) { return new CacheLookup(true, false, device); }
+        static CacheLookup miss() { return new CacheLookup(false, false, null); }
+        static CacheLookup redisFailure() { return new CacheLookup(false, true, null); }
+    }
+
+    public record DeviceChanged(long id) {}
 }

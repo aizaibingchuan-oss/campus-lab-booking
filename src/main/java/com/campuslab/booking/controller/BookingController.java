@@ -1,6 +1,9 @@
 package com.campuslab.booking.controller;
 
 import com.campuslab.booking.dto.BookingReceipt;
+import com.campuslab.booking.dto.PageResult;
+import com.campuslab.booking.entity.LabBooking;
+import com.campuslab.booking.ratelimit.RateLimit;
 import com.campuslab.booking.service.BookingService;
 import com.campuslab.booking.store.Models.Notice;
 import io.swagger.v3.oas.annotations.Operation;
@@ -15,12 +18,13 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.List;
 import java.util.UUID;
 
-/** 预约、查询和取消的 HTTP 入口。从验签通过的 JWT 取当前账号 ID。 */
+/** 预约、进度查询、取消、签到与通知 HTTP 入口。 */
 @RestController
 @RequestMapping("/api")
 public class BookingController {
@@ -32,16 +36,15 @@ public class BookingController {
 
     @Operation(summary = "提交普通或热门预约")
     @SecurityRequirement(name = "bearerAuth")
+    @RateLimit(resource = "booking-submit", capacity = 12, refillPerSec = 5.0, failClosed = false)
     @PostMapping("/slots/{slotId}/bookings")
     public ResponseEntity<BookingReceipt> reserve(
             @PathVariable("slotId") long slotId,
             @AuthenticationPrincipal Jwt jwt,
-            @Parameter(description = "客户端生成的 UUID。同一次预约重试时使用原值")
+            @Parameter(description = "客户端生成的 UUID。同一次预约重试时复用原值")
             @RequestHeader(name = "Idempotency-Key", required = false) UUID idempotencyKey) {
-        // sub 在登录签发 JWT 时已写成账号 ID。请求头只用来标记这次预约。
         long userId = Long.parseLong(jwt.getSubject());
         BookingReceipt receipt = bookingService.reserve(slotId, userId, idempotencyKey);
-        // Service 提交事务后再选择 HTTP 状态，业务拒绝也已经记录在账本中。
         HttpStatus status = switch (receipt.status()) {
             case "FAILED" -> HttpStatus.CONFLICT;
             case "PENDING" -> HttpStatus.ACCEPTED;
@@ -59,11 +62,20 @@ public class BookingController {
         return bookingService.result(slotId, Long.parseLong(jwt.getSubject()), requestId);
     }
 
+    @Operation(summary = "分页查询我的预约记录")
+    @SecurityRequirement(name = "bearerAuth")
+    @GetMapping("/bookings/me")
+    public PageResult<LabBooking> myBookings(
+            @RequestParam(name = "page", defaultValue = "1") int page,
+            @RequestParam(name = "size", defaultValue = "20") int size,
+            @AuthenticationPrincipal Jwt jwt) {
+        return bookingService.myBookings(Long.parseLong(jwt.getSubject()), page, size);
+    }
+
     @Operation(summary = "取消我的预约并归还名额")
     @SecurityRequirement(name = "bearerAuth")
     @PostMapping("/bookings/{bookingId}/cancel")
     public BookingReceipt cancel(@PathVariable("bookingId") long bookingId, @AuthenticationPrincipal Jwt jwt) {
-        // 取消用预约记录的 bookingId，同一笔预约可以安全重试取消。
         return bookingService.cancel(bookingId, Long.parseLong(jwt.getSubject()));
     }
 

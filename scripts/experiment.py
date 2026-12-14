@@ -1,17 +1,30 @@
-"""通过真实 HTTP、MySQL、Redis 和 RocketMQ 验收。无需安装 Python 第三方包。"""
+"""全链路端到端验收与压测脚本（纯 Python 标准库 + Keep-Alive 长连接池）。
+
+覆盖：
+1. 设备缓存（命中/空值防穿透/事务提交后失效/单飞防击穿）
+2. 普通时段 vs 热门时段并发压测（0 超卖、0 重复确认、P50/P95/P99、QPS、前置快拒计数）
+3. RocketMQ 事务消息回查、消费重试幂等、Outbox 失败退避与重复释放幂等
+4. Outbox 达到最大重试上限转 DEAD 与管理员手工重放闭环
+5. 令牌桶 Lua 限流（单用户突发超限返回 429）
+6. 热门时段 Redis-MySQL 对账检测与重建修复（reconcile / repair）
+7. 边界校验（未预热 503、重复取消幂等、个人分页历史查询、跨用户 404）
+8. 孤立预占超时补偿（PENDING_TIMEOUT）与未签到自动释放（NO_SHOW）
+9. 可观测性验证（X-Trace-Id 响应头、/actuator/prometheus 业务指标）
+10. Redis 断连故障注入与 AOF 重启恢复（--redis-restart）
+"""
 
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from http.client import HTTPConnection
 import json
 import math
 from pathlib import Path
 import subprocess
-from threading import Barrier
+from threading import Barrier, local
 import time
-from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+from urllib.parse import urlparse
 from uuid import uuid4
 
 
@@ -39,19 +52,42 @@ def wait_until(action, accepted, timeout=30, interval=0.12):
         time.sleep(interval)
 
 
-def p95(values):
+def percentile(values, p):
+    if not values:
+        return None
     ordered = sorted(values)
-    return round(ordered[math.ceil(len(ordered) * 0.95) - 1], 2)
+    idx = max(0, min(len(ordered) - 1, math.ceil(len(ordered) * p) - 1))
+    return round(ordered[idx], 2)
 
 
 class Lab:
     def __init__(self, base):
-        self.base = base.rstrip("/")
-        password = json.loads((ROOT / ".runtime/app.env.json").read_text(encoding="utf-8-sig"))["LAB_PRACTICE_ADMIN_PASSWORD"]
-        self.admin = self.login("lab-practice-admin", password)
+        parsed = urlparse(base.rstrip("/"))
+        self.host = parsed.hostname or "127.0.0.1"
+        self.port = parsed.port or 80
+        self._tls = local()
+        env_data = json.loads((ROOT / ".runtime/app.env.json").read_text(encoding="utf-8-sig"))
+        password = env_data.get("LAB_ADMIN_PASSWORD") or env_data["LAB_PRACTICE_ADMIN_PASSWORD"]
+        self.admin = self.login("lab-admin", password)
 
-    def call(self, path, method="GET", token=None, data=None, key=None, expected=(200,)):
-        headers = {"Accept": "application/json"}
+    def _conn(self):
+        conn = getattr(self._tls, "conn", None)
+        if conn is None:
+            conn = HTTPConnection(self.host, self.port, timeout=15)
+            self._tls.conn = conn
+        return conn
+
+    def _reset_conn(self):
+        conn = getattr(self._tls, "conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            self._tls.conn = None
+
+    def call_raw(self, path, method="GET", token=None, data=None, key=None, expected=(200,), accept="application/json"):
+        headers = {"Accept": accept, "Connection": "keep-alive"}
         payload = None
         if token:
             headers["Authorization"] = f"Bearer {token}"
@@ -59,15 +95,27 @@ class Lab:
             headers["Idempotency-Key"] = str(key)
         if data is not None:
             headers["Content-Type"] = "application/json"
-            payload = json.dumps(data).encode()
-        request = Request(f"{self.base}{path}", data=payload, headers=headers, method=method)
-        try:
-            with urlopen(request, timeout=15) as response:
-                status, raw = response.status, response.read()
-        except HTTPError as error:
-            status, raw = error.code, error.read()
+            payload = json.dumps(data).encode("utf-8")
+
+        for attempt in range(2):
+            conn = self._conn()
+            try:
+                conn.request(method, path, body=payload, headers=headers)
+                resp = conn.getresponse()
+                raw = resp.read()
+                status = resp.status
+                resp_headers = dict(resp.getheaders())
+                break
+            except Exception:
+                self._reset_conn()
+                if attempt == 1:
+                    raise
+        require(status in expected, f"{method} {path} 预期 {expected}，实际 {status} {raw.decode('utf-8', 'replace')}")
+        return status, raw, resp_headers
+
+    def call(self, path, method="GET", token=None, data=None, key=None, expected=(200,)):
+        status, raw, _ = self.call_raw(path, method, token, data, key, expected)
         body = json.loads(raw) if raw else None
-        require(status in expected, f"{method} {path} 预期 {expected}，实际 {status} {body}")
         return status, body
 
     def login(self, username, password):
@@ -89,10 +137,10 @@ class Lab:
     def slot(self, label, mode, capacity=1, grace=60000, warm=True):
         device = self.device(label)
         now = now_ms()
-        opens = now + 1800 if mode == "HOT" else now
+        opens = now + 1500 if mode == "HOT" else now
         slot = self.call("/api/admin/slots", "POST", self.admin, {
             "deviceId": device["id"], "mode": mode, "opensAt": opens,
-            "startsAt": now + 2000, "endsAt": now + 180000,
+            "startsAt": now + 1800, "endsAt": now + 180000,
             "capacity": capacity, "checkInGraceMs": grace,
         }, expected=(201,))[1]
         if mode == "HOT" and warm:
@@ -116,6 +164,9 @@ class Lab:
 
     def arm(self, slot, fault):
         self.call(f"/api/admin/experiments/slots/{slot['id']}/faults/{fault}", "POST", self.admin, expected=(204,))
+
+    def disarm(self, slot, fault):
+        self.call(f"/api/admin/experiments/slots/{slot['id']}/faults/{fault}", "DELETE", self.admin, expected=(204,))
 
     def stats(self, slot):
         return self.call(f"/api/admin/experiments/slots/{slot['id']}", token=self.admin)[1]
@@ -148,12 +199,17 @@ def cache_experiment(lab):
 
 
 def load_experiment(lab, mode, tokens, capacity):
-    slot = lab.slot(f"load-{mode.lower()}", mode, capacity)
+    slot = lab.slot(f"load-{mode.lower()}-{len(tokens)}", mode, capacity)
     lab.open(slot)
+    mq_before = lab.counters("mq")
     gate = Barrier(len(tokens))
+    wall_start = [0.0]
 
-    def reserve(token):
-        gate.wait(timeout=15)
+    def reserve(idx_token):
+        idx, token = idx_token
+        gate.wait(timeout=30)
+        if idx == 0:
+            wall_start[0] = time.perf_counter()
         began = time.perf_counter()
         code, body = lab.submit(slot, token)
         submitted = (time.perf_counter() - began) * 1000
@@ -163,7 +219,8 @@ def load_experiment(lab, mode, tokens, capacity):
         return code, submitted, confirmed, body.get("reason")
 
     with ThreadPoolExecutor(max_workers=len(tokens)) as pool:
-        results = list(pool.map(reserve, tokens))
+        results = list(pool.map(reserve, enumerate(tokens)))
+    submit_wall_s = max(0.001, (time.perf_counter() - wall_start[0]))
     codes = Counter(result[0] for result in results)
     successful_http = 202 if mode == "HOT" else 200
     require(codes == {successful_http: capacity, 409: len(tokens) - capacity}, f"{mode} 响应计数错误 {codes}")
@@ -174,11 +231,27 @@ def load_experiment(lab, mode, tokens, capacity):
     if mode == "HOT":
         require(stat["redisRemaining"] == 0, f"Redis 余量错误 {stat}")
     require(stat["requestRows"] == (capacity if mode == "HOT" else len(tokens)), f"{mode} 账本数量错误 {stat}")
-    return {"slot": slot["id"], "httpCodes": dict(codes), "dbRequestRows": stat["requestRows"],
-            "confirmed": stat["bookingRows"], "mysqlRemaining": stat["mysqlRemaining"],
-            "redisRemaining": stat["redisRemaining"],
-            "submitP95Ms": p95([item[1] for item in results]),
-            "confirmedP95Ms": p95([item[2] for item in results if item[2] is not None])}
+    mq_after = lab.counters("mq")
+    submit_latencies = [item[1] for item in results]
+    confirmed_latencies = [item[2] for item in results if item[2] is not None]
+    report = {
+        "slot": slot["id"],
+        "requests": len(tokens),
+        "capacity": capacity,
+        "httpCodes": dict(codes),
+        "dbRequestRows": stat["requestRows"],
+        "confirmed": stat["bookingRows"],
+        "mysqlRemaining": stat["mysqlRemaining"],
+        "redisRemaining": stat["redisRemaining"],
+        "submitP50Ms": percentile(submit_latencies, 0.50),
+        "submitP95Ms": percentile(submit_latencies, 0.95),
+        "submitP99Ms": percentile(submit_latencies, 0.99),
+        "confirmedP95Ms": percentile(confirmed_latencies, 0.95),
+        "approxSubmitQps": round(len(tokens) / max(0.001, max(submit_latencies) / 1000.0), 1),
+    }
+    if mode == "HOT":
+        report["fastRejectsBeforeMq"] = mq_after["fastRejects"] - mq_before["fastRejects"]
+    return report
 
 
 def broker_experiment(lab, tokens):
@@ -191,7 +264,6 @@ def broker_experiment(lab, tokens):
     _, body = lab.submit(slot, tokens[0], key, expected=(202,))
     require(lab.submit(slot, tokens[0], key, expected=(202, 200))[1]["requestId"] == body["requestId"],
             "幂等重试改变了请求 ID")
-    # 使用新幂等键重复抢相同时段应被用户索引拦下。
     _, duplicate = lab.submit(slot, tokens[0], expected=(409,))
     require(duplicate["reason"] == "ALREADY_BOOKED", f"一人一单检验错误 {duplicate}")
     receipt = lab.terminal(slot, tokens[0], body["requestId"])
@@ -201,6 +273,9 @@ def broker_experiment(lab, tokens):
     wait_until(lambda: lab.call("/api/notifications", token=tokens[0])[1],
                lambda notices: any(n["requestId"] == body["requestId"] and n["status"] == "CONFIRMED"
                                    for n in notices))
+    my_page = lab.call("/api/bookings/me?page=1&size=10", token=tokens[0])[1]
+    require(my_page["total"] >= 1 and any(b["id"] == receipt["bookingId"] for b in my_page["items"]),
+            f"我的预约分页查询缺少刚确认的记录 {my_page}")
     stat = lab.stats(slot)
     require(stat["bookingRows"] == 1 and stat["publishRetries"] >= 1, f"确认幂等或 Outbox 重试未发生 {stat}")
     lab.result(slot, tokens[1], body["requestId"], expected=(404,))
@@ -218,7 +293,76 @@ def broker_experiment(lab, tokens):
             "repeatedReleaseEvents": duplicate_result["repeatedReleases"] - counters["repeatedReleases"],
             "publishRetries": released["publishRetries"], "mysqlRemainingAfterCancel": released["mysqlRemaining"],
             "redisRemainingAfterCancel": released["redisRemaining"], "bookingRows": released["bookingRows"],
-            "crossUserAccess": "404"}
+            "myBookingsTotal": my_page["total"], "crossUserAccess": "404"}
+
+
+def outbox_dead_replay_experiment(lab, token):
+    slot = lab.slot("outbox-dead", "NORMAL")
+    lab.arm(slot, "OUTBOX_DEAD")
+    _, receipt = lab.submit(slot, token, expected=(200,))
+    dead_event = wait_until(
+        lambda: lab.call("/api/admin/outbox/dead", token=lab.admin)[1],
+        lambda items: any(item["requestId"] == receipt["requestId"] for item in items),
+        timeout=25
+    )
+    target = next(item for item in dead_event if item["requestId"] == receipt["requestId"])
+    lab.disarm(slot, "OUTBOX_DEAD")
+    lab.call(f"/api/admin/outbox/{target['id']}/replay", "POST", lab.admin, expected=(204,))
+    wait_until(
+        lambda: lab.call("/api/notifications", token=token)[1],
+        lambda notices: any(n["requestId"] == receipt["requestId"] and n["status"] == "CONFIRMED" for n in notices),
+        timeout=15
+    )
+    return {"slot": slot["id"], "deadEventId": target["id"], "attemptsBeforeDead": target["attempts"],
+            "replayedNoticeDelivered": True}
+
+
+def reconcile_experiment(lab, token):
+    slot = lab.slot("reconcile", "HOT", capacity=2)
+    lab.open(slot)
+    _, body = lab.submit(slot, token, expected=(202,))
+    lab.terminal(slot, token, body["requestId"])
+    clean = wait_until(
+        lambda: lab.call(f"/api/admin/slots/{slot['id']}/reconcile", token=lab.admin)[1],
+        lambda r: r["consistent"] and r["redisPendingCount"] == 0
+    )
+    redis_cli = ["wsl", "-d", "Ubuntu-22.04", "--cd", "/tmp", "--", "redis-cli", "-p", "16380"]
+    subprocess.run(redis_cli + ["SET", f"lab:booking:hot:{{{slot['id']}}}:remaining", "99"], check=True, timeout=10)
+    drifted = lab.call(f"/api/admin/slots/{slot['id']}/reconcile", token=lab.admin)[1]
+    require(not drifted["consistent"] and drifted["summary"] == "REDIS_MYSQL_DRIFT", f"未检出库存漂移 {drifted}")
+    repaired = lab.call(f"/api/admin/slots/{slot['id']}/reconcile/repair", "POST", lab.admin)[1]
+    require(repaired["consistent"] and repaired["redisRemaining"] == 1 and repaired["mysqlRemaining"] == 1,
+            f"对账修复结果异常 {repaired}")
+    return {"slot": slot["id"], "beforeDrift": clean["summary"], "detectedDrift": drifted["summary"],
+            "afterRepair": repaired["summary"], "repairedRemaining": repaired["redisRemaining"]}
+
+
+def ratelimit_experiment(lab):
+    burst_user = lab.student("ratelimit-burst")
+    slot = lab.slot("ratelimit", "NORMAL", capacity=1)
+    codes = Counter()
+    for _ in range(18):
+        code, _ = lab.submit(slot, burst_user, expected=(200, 409, 429))
+        codes[code] += 1
+    require(codes[429] >= 1, f"突发请求未触发 429 令牌桶限流 {codes}")
+    return {"slot": slot["id"], "burstRequests": 18, "httpCodes": dict(codes)}
+
+
+def observability_experiment(lab):
+    _, raw, headers = lab.call_raw("/api/health")
+    trace_id = headers.get("X-Trace-Id") or headers.get("x-trace-id")
+    require(trace_id is not None and len(trace_id) >= 8, f"响应头缺少 X-Trace-Id: {headers}")
+    _, prom_raw, _ = lab.call_raw("/actuator/prometheus", accept="*/*")
+    prom_text = prom_raw.decode("utf-8", "replace")
+    required_metrics = [
+        "booking_requests_total",
+        "booking_hot_fast_reject_total",
+        "booking_outbox_pending",
+        "booking_ratelimit_rejected_total",
+    ]
+    missing = [m for m in required_metrics if m not in prom_text]
+    require(not missing, f"Prometheus 端点缺少指标: {missing}")
+    return {"traceIdHeader": trace_id, "prometheusVerifiedMetrics": required_metrics}
 
 
 def boundary_experiment(lab, tokens):
@@ -281,7 +425,7 @@ def attendance_experiment(lab, tokens):
 
 
 def outage_experiment(lab, token):
-    """仅停止实验 Redis 的 16380 实例。启动脚本复用同一份 AOF。"""
+    """仅停止本地实验 Redis 16380 实例，验证热门快速失败 503 + 普通正常 200 + AOF 重启恢复。"""
     hot = lab.slot("outage-hot", "HOT")
     cold = lab.slot("outage-normal", "NORMAL")
     lab.open(hot)
@@ -290,7 +434,7 @@ def outage_experiment(lab, token):
     baseline = lab.counters("cache")
     redis_cli = ["wsl", "-d", "Ubuntu-22.04", "--cd", "/tmp", "--", "redis-cli", "-p", "16380"]
     config = subprocess.check_output(redis_cli + ["--raw", "CONFIG", "GET", "dir"])
-    require(b"/var/tmp/lab-device-booking-practice-redis" in config, "16380 上不是本项目 Redis 实例")
+    require(b"/var/tmp/campus-lab-booking-redis" in config, f"16380 上不是本项目 Redis 实例: {config}")
     try:
         subprocess.run(redis_cli + ["SHUTDOWN"], check=True, timeout=15)
         require(lab.call(details)[1]["id"] == hot["deviceId"], "Redis 断开后设备查询不能回源")
@@ -303,7 +447,12 @@ def outage_experiment(lab, token):
     finally:
         subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
                         str(ROOT / "scripts/Start-Local.ps1"), "-RedisOnly"], check=True, timeout=45)
-    require(lab.stats(hot)["requestRows"] == 0, "Redis 失败时热门请求访问了 MySQL 账本")
+    restored = wait_until(
+        lambda: lab.call(f"/api/admin/experiments/slots/{hot['id']}", token=lab.admin, expected=(200, 503)),
+        lambda resp: resp[0] == 200 and resp[1]["redisRemaining"] == 1,
+        timeout=15
+    )[1]
+    require(restored["requestRows"] == 0, "Redis 失败时热门请求访问了 MySQL 账本")
     _, receipt = lab.submit(hot, token, expected=(202,))
     lab.terminal(hot, token, receipt["requestId"])
     return {"hotOfflineHttp": 503, "normalOfflineHttp": 200,
@@ -316,13 +465,16 @@ def main():
     parser.add_argument("--base", default="http://127.0.0.1:18082")
     parser.add_argument("--requests", type=int, default=100)
     parser.add_argument("--capacity", type=int, default=20)
+    parser.add_argument("--stress-requests", type=int, default=300)
+    parser.add_argument("--stress-capacity", type=int, default=30)
     parser.add_argument("--redis-restart", action="store_true")
     parser.add_argument("--output", type=Path, default=ROOT / "reports/local-experiment.json")
     args = parser.parse_args()
-    require(0 < args.capacity < args.requests <= 300, "要求 0 < capacity < requests <= 300")
+    require(0 < args.capacity < args.requests <= 1000, "要求 0 < capacity < requests <= 1000")
+    total_users = max(args.requests, args.stress_requests)
     lab = Lab(args.base)
-    with ThreadPoolExecutor(max_workers=12) as pool:
-        tokens = list(pool.map(lab.student, range(args.requests)))
+    with ThreadPoolExecutor(max_workers=20) as pool:
+        tokens = list(pool.map(lab.student, range(total_users)))
     report = {"runAt": datetime.now(timezone.utc).astimezone().isoformat(),
               "requests": args.requests, "capacity": args.capacity, "scenarios": {}}
 
@@ -332,14 +484,20 @@ def main():
         print(json.dumps(report["scenarios"][label], ensure_ascii=False), flush=True)
 
     run("cache", lambda: cache_experiment(lab))
-    run("normal", lambda: load_experiment(lab, "NORMAL", tokens, args.capacity))
-    run("hot", lambda: load_experiment(lab, "HOT", tokens, args.capacity))
+    run("normal", lambda: load_experiment(lab, "NORMAL", tokens[:args.requests], args.capacity))
+    run("hot", lambda: load_experiment(lab, "HOT", tokens[:args.requests], args.capacity))
+    if args.stress_requests > args.requests:
+        run("hotStress", lambda: load_experiment(lab, "HOT", tokens[:args.stress_requests], args.stress_capacity))
     run("rocketmq", lambda: broker_experiment(lab, tokens))
+    run("outboxDeadReplay", lambda: outbox_dead_replay_experiment(lab, tokens[2]))
+    run("reconcile", lambda: reconcile_experiment(lab, tokens[3]))
+    run("rateLimit", lambda: ratelimit_experiment(lab))
+    run("observability", lambda: observability_experiment(lab))
     run("boundaries", lambda: boundary_experiment(lab, tokens))
-    run("pendingCompensation", lambda: pending_experiment(lab, tokens[0]))
-    run("attendance", lambda: attendance_experiment(lab, tokens))
+    run("pendingCompensation", lambda: pending_experiment(lab, tokens[4]))
+    run("attendance", lambda: attendance_experiment(lab, tokens[5:7]))
     if args.redis_restart:
-        run("redisOutage", lambda: outage_experiment(lab, tokens[0]))
+        run("redisOutage", lambda: outage_experiment(lab, tokens[7]))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"Saved {args.output}", flush=True)

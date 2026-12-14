@@ -1,10 +1,11 @@
 package com.campuslab.booking.flow;
 
+import com.campuslab.booking.entity.LabSlot;
 import com.campuslab.booking.mapper.BookingMapper;
+import com.campuslab.booking.observability.BookingMetrics;
 import com.campuslab.booking.store.Models.Command;
 import com.campuslab.booking.store.Models.Mode;
 import com.campuslab.booking.store.Models.Request;
-import com.campuslab.booking.entity.LabSlot;
 import com.campuslab.booking.store.Models.Status;
 import com.campuslab.booking.web.ApiProblem;
 import org.springframework.dao.DataAccessException;
@@ -14,7 +15,7 @@ import org.springframework.stereotype.Service;
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 
-/** 统一预约入口。使用用户、时段和客户端幂等键生成稳定请求 ID。 */
+/** 统一预约入口：根据时段模式路由（NORMAL 同步 MySQL / HOT 只读预检 + RocketMQ 事务消息）。 */
 @Service
 public class ReservationService {
     private final SlotCatalog slots;
@@ -22,44 +23,68 @@ public class ReservationService {
     private final BookingMapper store;
     private final HotStock stock;
     private final RocketBooking messages;
+    private final ExperimentFaults faults;
+    private final BookingMetrics metrics;
 
     public ReservationService(SlotCatalog slots, BookingTransactions transactions, BookingMapper store,
-                              HotStock stock, RocketBooking messages) {
+                              HotStock stock, RocketBooking messages, ExperimentFaults faults,
+                              BookingMetrics metrics) {
         this.slots = slots;
         this.transactions = transactions;
         this.store = store;
         this.stock = stock;
         this.messages = messages;
+        this.faults = faults;
+        this.metrics = metrics;
     }
 
     public Receipt submit(long slotId, long userId, UUID idempotencyKey) {
         LabSlot slot = slots.get(slotId);
-        long now = System.currentTimeMillis();
-        if (slot.mode() == Mode.HOT && idempotencyKey == null) {
-            throw new ApiProblem(HttpStatus.BAD_REQUEST, "IDEMPOTENCY_KEY_REQUIRED");
-        }
-        String identity = userId + ":" + slotId + ":" + idempotencyKey;
-        String requestId = idempotencyKey == null ? UUID.randomUUID().toString()
-                : UUID.nameUUIDFromBytes(identity.getBytes(StandardCharsets.UTF_8)).toString();
-        Command command = new Command(requestId, slotId, userId, now);
-        if (slot.mode() == Mode.NORMAL) {
-            return view(transactions.confirm(command));
-        }
+        long startNanos = System.nanoTime();
+        String modeTag = slot.mode().name();
         try {
-            HotStock.Receipt existing = stock.receipt(slotId, requestId);
-            if (existing != null && existing.userId() == userId) {
-                return hotView(slotId, requestId, existing.state());
+            long now = System.currentTimeMillis();
+            if (slot.mode() == Mode.HOT && idempotencyKey == null) {
+                throw new ApiProblem(HttpStatus.BAD_REQUEST, "IDEMPOTENCY_KEY_REQUIRED");
             }
-            if (!stock.ready(slotId)) {
-                throw ApiProblem.unavailable("HOT_SLOT_NOT_WARM");
+            String identity = userId + ":" + slotId + ":" + idempotencyKey;
+            String requestId = idempotencyKey == null ? UUID.randomUUID().toString()
+                    : UUID.nameUUIDFromBytes(identity.getBytes(StandardCharsets.UTF_8)).toString();
+            Command command = new Command(requestId, slotId, userId, now);
+
+            if (slot.mode() == Mode.NORMAL) {
+                Receipt receipt = view(transactions.confirm(command));
+                metrics.recordRequest(modeTag, receipt.status().name());
+                return receipt;
             }
-        } catch (DataAccessException error) {
-            throw ApiProblem.unavailable("HOT_STOCK_UNAVAILABLE");
+
+            // 热门时段先走单次只读 Lua 预检：命中幂等直接返回；未预热/售罄/未开放/已预约直接拦截，不消耗 RocketMQ 半消息。
+            String precheck;
+            try {
+                precheck = stock.precheck(slotId, requestId, userId, now);
+            } catch (DataAccessException error) {
+                metrics.recordRequest(modeTag, "REDIS_UNAVAILABLE");
+                throw ApiProblem.unavailable("HOT_STOCK_UNAVAILABLE");
+            }
+            if (!"ALLOW".equals(precheck)) {
+                if (precheck != null && precheck.startsWith("REJECTED:")) {
+                    faults.fastReject();
+                    metrics.recordHotFastReject(precheck.substring("REJECTED:".length()));
+                }
+                Receipt receipt = hotView(slotId, requestId, precheck);
+                metrics.recordRequest(modeTag, receipt.status().name());
+                return receipt;
+            }
+            if (!messages.isRunning()) {
+                metrics.recordRequest(modeTag, "MQ_UNAVAILABLE");
+                throw ApiProblem.unavailable("BOOKING_MQ_UNAVAILABLE");
+            }
+            Receipt receipt = hotView(slotId, requestId, messages.submit(command));
+            metrics.recordRequest(modeTag, receipt.status().name());
+            return receipt;
+        } finally {
+            metrics.recordSubmitLatency(modeTag, System.nanoTime() - startNanos);
         }
-        if (!messages.isRunning()) {
-            throw ApiProblem.unavailable("BOOKING_MQ_UNAVAILABLE");
-        }
-        return hotView(slotId, requestId, messages.submit(command));
     }
 
     public Receipt result(long slotId, long userId, String requestId) {
@@ -94,7 +119,7 @@ public class ReservationService {
     }
 
     private Receipt hotView(long slotId, String requestId, String state) {
-        if ("NOT_WARM".equals(state)) {
+        if (state == null || "NOT_WARM".equals(state)) {
             throw ApiProblem.unavailable("HOT_SLOT_NOT_WARM");
         }
         if ("PENDING".equals(state)) {

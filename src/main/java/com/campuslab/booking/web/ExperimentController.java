@@ -9,7 +9,9 @@ import com.campuslab.booking.store.Models.Mode;
 import com.campuslab.booking.store.Models.Quota;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.dao.DataAccessException;
 import org.springframework.http.HttpStatus;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -19,7 +21,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 import java.util.Map;
 
-/** 实验指标直接读取账本与 Redis 余量。实验路由需要显式开启，并受管理员权限保护。 */
+/** 实验与压测观测路由：仅在 lab.experiments=true 时开启，并受管理员权限保护。 */
 @RestController
 @RequestMapping("/api/admin/experiments")
 @ConditionalOnProperty(name = "lab.experiments", havingValue = "true")
@@ -54,8 +56,14 @@ public class ExperimentController {
     SlotStats stats(@PathVariable long slot) {
         Mode mode = slots.get(slot).mode();
         Quota quota = store.quota(slot);
-        return new SlotStats(quota.capacity(), quota.remaining(),
-                mode == Mode.HOT ? hot.remaining(slot) : null, store.countActive(slot),
+        Integer redisRemaining;
+        try {
+            redisRemaining = mode == Mode.HOT ? hot.remaining(slot) : null;
+        } catch (DataAccessException error) {
+            throw ApiProblem.unavailable("HOT_STOCK_RECONNECTING");
+        }
+        return new SlotStats(quota.capacity(), quota.remainQuota(),
+                redisRemaining, store.countActive(slot),
                 store.countBookings(slot), store.countRequests(slot), store.publishRetries(slot),
                 store.unpublished(slot));
     }
@@ -65,6 +73,12 @@ public class ExperimentController {
     void arm(@PathVariable long slot, @PathVariable ExperimentFaults.Fault fault) {
         slots.get(slot);
         faults.arm(slot, fault);
+    }
+
+    @DeleteMapping("/slots/{slot}/faults/{fault}")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    void disarm(@PathVariable long slot, @PathVariable ExperimentFaults.Fault fault) {
+        faults.disarm(slot, fault);
     }
 
     record SlotStats(int capacity, int mysqlRemaining, Integer redisRemaining, int activeBookings,

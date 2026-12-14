@@ -1,16 +1,18 @@
 {
-  "runAt": "2026-12-09T17:45:17.692921+08:00",
+  "runAt": "2026-12-14T17:17:36.553950+08:00",
   "requests": 100,
   "capacity": 20,
   "scenarios": {
     "cache": {
+      "databaseReads": 3,
       "hits": 1,
       "redisErrors": 0,
-      "emptyHits": 1,
-      "databaseReads": 3
+      "emptyHits": 1
     },
     "normal": {
-      "slot": 37,
+      "slot": 21,
+      "requests": 100,
+      "capacity": 20,
       "httpCodes": {
         "409": 80,
         "200": 20
@@ -19,24 +21,52 @@
       "confirmed": 20,
       "mysqlRemaining": 0,
       "redisRemaining": null,
-      "submitP95Ms": 1605.21,
-      "confirmedP95Ms": 337.52
+      "submitP50Ms": 535.81,
+      "submitP95Ms": 799.79,
+      "submitP99Ms": 836.02,
+      "confirmedP95Ms": 283.28,
+      "approxSubmitQps": 119.4
     },
     "hot": {
-      "slot": 38,
+      "slot": 22,
+      "requests": 100,
+      "capacity": 20,
       "httpCodes": {
-        "409": 80,
-        "202": 20
+        "202": 20,
+        "409": 80
       },
       "dbRequestRows": 20,
       "confirmed": 20,
       "mysqlRemaining": 0,
       "redisRemaining": 0,
-      "submitP95Ms": 956.41,
-      "confirmedP95Ms": 1292.02
+      "submitP50Ms": 521.7,
+      "submitP95Ms": 537.96,
+      "submitP99Ms": 538.87,
+      "confirmedP95Ms": 775.56,
+      "approxSubmitQps": 185.3,
+      "fastRejectsBeforeMq": 0
+    },
+    "hotStress": {
+      "slot": 23,
+      "requests": 300,
+      "capacity": 30,
+      "httpCodes": {
+        "409": 270,
+        "202": 30
+      },
+      "dbRequestRows": 30,
+      "confirmed": 30,
+      "mysqlRemaining": 0,
+      "redisRemaining": 0,
+      "submitP50Ms": 164.19,
+      "submitP95Ms": 217.35,
+      "submitP99Ms": 229.29,
+      "confirmedP95Ms": 400.5,
+      "approxSubmitQps": 1304.1,
+      "fastRejectsBeforeMq": 237
     },
     "rocketmq": {
-      "slot": 39,
+      "slot": 24,
       "committedChecks": 1,
       "commandRedeliveries": 1,
       "repeatedReleaseEvents": 1,
@@ -44,7 +74,39 @@
       "mysqlRemainingAfterCancel": 1,
       "redisRemainingAfterCancel": 1,
       "bookingRows": 1,
+      "myBookingsTotal": 2,
       "crossUserAccess": "404"
+    },
+    "outboxDeadReplay": {
+      "slot": 25,
+      "deadEventId": 380,
+      "attemptsBeforeDead": 4,
+      "replayedNoticeDelivered": true
+    },
+    "reconcile": {
+      "slot": 26,
+      "beforeDrift": "CONSISTENT",
+      "detectedDrift": "REDIS_MYSQL_DRIFT",
+      "afterRepair": "CONSISTENT",
+      "repairedRemaining": 1
+    },
+    "rateLimit": {
+      "slot": 27,
+      "burstRequests": 18,
+      "httpCodes": {
+        "200": 1,
+        "409": 11,
+        "429": 6
+      }
+    },
+    "observability": {
+      "traceIdHeader": "fa82e47ba5944698",
+      "prometheusVerifiedMetrics": [
+        "booking_requests_total",
+        "booking_hot_fast_reject_total",
+        "booking_outbox_pending",
+        "booking_ratelimit_rejected_total"
+      ]
     },
     "boundaries": {
       "normalDuplicateRequests": 2,
@@ -55,14 +117,14 @@
       "hotWithoutWarmRequestRows": 0
     },
     "pendingCompensation": {
-      "slot": 42,
+      "slot": 30,
       "status": "FAILED",
       "reason": "PENDING_TIMEOUT",
       "mysqlRemaining": 1,
       "redisRemaining": 1
     },
     "attendance": {
-      "slot": 43,
+      "slot": 31,
       "expiredStatus": "NO_SHOW",
       "replacementStatus": "CHECKED_IN",
       "mysqlRemaining": 0,

@@ -11,11 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-/**
- * 第 11 步的真实数据库实验，运行前先执行 sql/03-create-lab-user.sql。
- * 保留一个 step11-demo 演示账号，方便在 IDEA 数据库窗口查看。
- * 演示密码为 LabStudy123!，只用于跟练。
- */
+/** BCrypt 哈希加盐与密码验证集成测试。 */
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.NONE)
 class PasswordStorageIT {
     @Autowired

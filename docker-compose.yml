@@ -1,0 +1,112 @@
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: campus-booking-mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: ${LAB_DB_PASSWORD:-lab_booking_pass}
+      MYSQL_DATABASE: campus_lab_booking
+      TZ: Asia/Shanghai
+    ports:
+      - "13306:3306"
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+      - --default-authentication-plugin=mysql_native_password
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-p${LAB_DB_PASSWORD:-lab_booking_pass}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7.2-alpine
+    container_name: campus-booking-redis
+    ports:
+      - "16380:6379"
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --appendfsync
+      - everysec
+      - --maxmemory
+      - 256mb
+      - --maxmemory-policy
+      - noeviction
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  rocketmq-namesrv:
+    image: apache/rocketmq:5.3.1
+    container_name: campus-booking-rmq-namesrv
+    ports:
+      - "19876:9876"
+    command: sh mqnamesrv
+    environment:
+      MAX_POSSIBLE_HEAP: 256000000
+
+  rocketmq-broker:
+    image: apache/rocketmq:5.3.1
+    container_name: campus-booking-rmq-broker
+    depends_on:
+      - rocketmq-namesrv
+    ports:
+      - "10909:10909"
+      - "10911:10911"
+      - "10912:10912"
+    environment:
+      NAMESRV_ADDR: rocketmq-namesrv:9876
+      MAX_POSSIBLE_HEAP: 512000000
+    volumes:
+      - ./docker/broker.conf:/home/rocketmq/rocketmq-5.3.1/conf/broker.conf:ro
+    command: sh mqbroker -c /home/rocketmq/rocketmq-5.3.1/conf/broker.conf
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: campus-booking-app
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rocketmq-broker:
+        condition: service_started
+    ports:
+      - "18082:18082"
+    environment:
+      LAB_HTTP_ADDRESS: 0.0.0.0
+      LAB_HTTP_PORT: 18082
+      LAB_DB_URL: jdbc:mysql://mysql:3306/campus_lab_booking?sslMode=DISABLED&allowPublicKeyRetrieval=true&connectionTimeZone=UTC
+      LAB_DB_USER: root
+      LAB_DB_PASSWORD: ${LAB_DB_PASSWORD:-lab_booking_pass}
+      LAB_REDIS_HOST: redis
+      LAB_REDIS_PORT: 6379
+      LAB_MQ_ENABLED: "true"
+      LAB_MQ_NAMESERVER: rocketmq-namesrv:9876
+      LAB_ADMIN_USERNAME: ${LAB_ADMIN_USERNAME:-lab-admin}
+      LAB_ADMIN_PASSWORD: ${LAB_ADMIN_PASSWORD:-CampusLab2026!}
+      LAB_JWT_SECRET: ${LAB_JWT_SECRET:-campus-lab-booking-dev-jwt-secret-key-32bytes!}
+      LAB_EXPERIMENTS: ${LAB_EXPERIMENTS:-false}
+
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    container_name: campus-booking-prometheus
+    depends_on:
+      - app
+    ports:
+      - "19090:9090"
+    volumes:
+      - ./docker/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+
+volumes:
+  mysql_data:
+  redis_data:

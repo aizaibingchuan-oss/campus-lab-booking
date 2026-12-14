@@ -1,39 +1,70 @@
-# Spring Boot 启动时会读取此文件。server.port 设置 HTTP 服务监听的端口。
 server:
-  address: ${LAB_PRACTICE_HTTP_ADDRESS:127.0.0.1}
-  port: ${LAB_PRACTICE_HTTP_PORT:18082}
+  address: ${LAB_HTTP_ADDRESS:127.0.0.1}
+  port: ${LAB_HTTP_PORT:18082}
+  tomcat:
+    threads:
+      max: ${LAB_TOMCAT_MAX_THREADS:200}
+      min-spare: 20
+    accept-count: 200
 
 spring:
+  application:
+    name: campus-lab-booking
   datasource:
-    # 用第 6 步建好的本机练习库。JDBC URL 依次指定主机、端口和数据库。
-    url: ${LAB_PRACTICE_DB_URL:jdbc:mysql://127.0.0.1:13306/campus_lab_booking_practice?sslMode=DISABLED&allowPublicKeyRetrieval=true&connectionTimeZone=UTC}
-    username: ${LAB_PRACTICE_DB_USER:root}
-    password: ${LAB_PRACTICE_DB_PASSWORD:}
+    url: ${LAB_DB_URL:jdbc:mysql://127.0.0.1:13306/campus_lab_booking_v2?sslMode=DISABLED&allowPublicKeyRetrieval=true&connectionTimeZone=UTC}
+    username: ${LAB_DB_USER:root}
+    password: ${LAB_DB_PASSWORD:}
     hikari:
-      maximum-pool-size: 20
+      maximum-pool-size: ${LAB_DB_POOL_SIZE:30}
+      minimum-idle: 10
+      connection-timeout: 5000
   sql:
     init:
-      mode: always
+      mode: ${LAB_SQL_INIT_MODE:always}
       encoding: UTF-8
   data:
     redis:
-      # 连接第 22 步启动的本机 WSL Redis。默认使用 DB 0。
-      host: ${LAB_PRACTICE_REDIS_HOST:127.0.0.1}
-      port: ${LAB_PRACTICE_REDIS_PORT:16380}
-      password: ${LAB_PRACTICE_REDIS_PASSWORD:}
-      # 缓存请求超时后可尽快回源，单位为毫秒。
+      host: ${LAB_REDIS_HOST:127.0.0.1}
+      port: ${LAB_REDIS_PORT:16380}
+      password: ${LAB_REDIS_PASSWORD:}
       connect-timeout: 400ms
-      timeout: 400ms
+      timeout: 500ms
   task:
     scheduling:
       pool:
-        size: 3
+        size: 4
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus
+  endpoint:
+    health:
+      probes:
+        enabled: true
+  metrics:
+    tags:
+      application: ${spring.application.name}
+
+logging:
+  pattern:
+    console: "%d{yyyy-MM-dd HH:mm:ss.SSS} %-5level [%thread] [trace=%X{traceId:-}] %logger{36} - %msg%n"
 
 lab:
-  admin-password: ${LAB_PRACTICE_ADMIN_PASSWORD:}
-  experiments: ${LAB_PRACTICE_EXPERIMENTS:false}
-  pending-timeout-ms: ${LAB_PRACTICE_PENDING_TIMEOUT_MS:120000}
+  admin-username: ${LAB_ADMIN_USERNAME:lab-admin}
+  admin-password: ${LAB_ADMIN_PASSWORD:}
+  jwt-secret: ${LAB_JWT_SECRET:}
+  experiments: ${LAB_EXPERIMENTS:false}
+  pending-timeout-ms: ${LAB_PENDING_TIMEOUT_MS:120000}
+  outbox:
+    max-attempts: ${LAB_OUTBOX_MAX_ATTEMPTS:8}
+    lease-ms: ${LAB_OUTBOX_LEASE_MS:15000}
+    batch-size: ${LAB_OUTBOX_BATCH_SIZE:100}
+  ratelimit:
+    enabled: ${LAB_RATELIMIT_ENABLED:true}
   mq:
-    enabled: ${LAB_PRACTICE_MQ_ENABLED:false}
-    nameserver: ${LAB_PRACTICE_MQ_NAMESERVER:127.0.0.1:19876}
-    namespace: ${LAB_PRACTICE_MQ_PREFIX:lab-booking-practice}
+    enabled: ${LAB_MQ_ENABLED:false}
+    nameserver: ${LAB_MQ_NAMESERVER:127.0.0.1:19876}
+    namespace: ${LAB_MQ_PREFIX:lab-booking}
+    max-reconsume-times: ${LAB_MQ_MAX_RECONSUME:5}

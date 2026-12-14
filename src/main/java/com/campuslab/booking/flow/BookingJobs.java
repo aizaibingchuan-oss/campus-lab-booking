@@ -1,10 +1,12 @@
 package com.campuslab.booking.flow;
 
-import com.campuslab.booking.mapper.BookingMapper;
 import com.campuslab.booking.entity.LabBooking;
+import com.campuslab.booking.entity.LabSlot;
+import com.campuslab.booking.mapper.BookingMapper;
+import com.campuslab.booking.observability.BookingMetrics;
 import com.campuslab.booking.store.Models.Command;
 import com.campuslab.booking.store.Models.Event;
-import com.campuslab.booking.entity.LabSlot;
+import jakarta.annotation.PostConstruct;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -12,7 +14,9 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
-/** 补发 Outbox，清理长期未确认的预占，处理未签到预约。每个业务操作独立提交。 */
+import java.util.List;
+
+/** 后台可靠调度：Outbox SKIP LOCKED 多实例发布与死信流转、孤立预占超时补偿、未签到自动释放。 */
 @Component
 @ConditionalOnProperty(name = "lab.mq.enabled", havingValue = "true")
 public class BookingJobs {
@@ -23,24 +27,45 @@ public class BookingJobs {
     private final SlotCatalog slots;
     private final RocketBooking messages;
     private final ExperimentFaults faults;
+    private final BookingMetrics metrics;
     private final long pendingTimeout;
+    private final int maxOutboxAttempts;
+    private final long outboxLeaseMs;
+    private final int outboxBatchSize;
 
     public BookingJobs(BookingMapper store, BookingTransactions bookings, HotStock stock, SlotCatalog slots,
-                       RocketBooking messages, ExperimentFaults faults,
-                       @Value("${lab.pending-timeout-ms}") long pendingTimeout) {
+                       RocketBooking messages, ExperimentFaults faults, BookingMetrics metrics,
+                       @Value("${lab.pending-timeout-ms:120000}") long pendingTimeout,
+                       @Value("${lab.outbox.max-attempts:8}") int maxOutboxAttempts,
+                       @Value("${lab.outbox.lease-ms:15000}") long outboxLeaseMs,
+                       @Value("${lab.outbox.batch-size:100}") int outboxBatchSize) {
         this.store = store;
         this.bookings = bookings;
         this.stock = stock;
         this.slots = slots;
         this.messages = messages;
         this.faults = faults;
+        this.metrics = metrics;
         this.pendingTimeout = pendingTimeout;
+        this.maxOutboxAttempts = maxOutboxAttempts;
+        this.outboxLeaseMs = outboxLeaseMs;
+        this.outboxBatchSize = outboxBatchSize;
+    }
+
+    @PostConstruct
+    void bindMetrics() {
+        metrics.registerOutboxGauges(store::countPendingOutbox, store::countDeadOutbox);
     }
 
     @Scheduled(fixedDelay = 250)
-    void publishOutbox() {
-        for (Event event : store.dueEvents(System.currentTimeMillis())) {
+    public void publishOutbox() {
+        long now = System.currentTimeMillis();
+        List<Event> claimed = bookings.claimDueOutbox(now, now + outboxLeaseMs, outboxBatchSize);
+        for (Event event : claimed) {
             try {
+                if (faults.isArmed(event.slotId(), ExperimentFaults.Fault.OUTBOX_DEAD)) {
+                    throw new IllegalStateException("Simulated persistent Outbox failure for dead-letter verification");
+                }
                 if (faults.take(event.slotId(), ExperimentFaults.Fault.OUTBOX_FAIL)) {
                     throw new IllegalStateException("Simulated temporary Outbox publish failure");
                 }
@@ -51,14 +76,20 @@ public class BookingJobs {
                 }
                 store.markPublished(event.id(), System.currentTimeMillis());
             } catch (Exception error) {
-                LOG.warn("Outbox 事件 {} 发布未完成，安排重试，原因 {}", event.id(), error.getMessage());
-                store.postpone(event.id(), System.currentTimeMillis());
+                String msg = truncate(error.getMessage(), 240);
+                LOG.warn("Outbox 事件 {} 发布未完成，安排退避重试或转死信，原因 {}", event.id(), msg);
+                long prevDead = store.countDeadOutbox();
+                store.postponeOrDead(event.id(), System.currentTimeMillis(), maxOutboxAttempts, msg);
+                if (store.countDeadOutbox() > prevDead) {
+                    metrics.recordOutboxDead();
+                    LOG.error("Outbox 事件 {} 达到最大重试上限({})，已转入 DEAD 状态等待人工重放", event.id(), maxOutboxAttempts);
+                }
             }
         }
     }
 
     @Scheduled(fixedDelay = 1000)
-    void expireBookings() {
+    public void expireBookings() {
         long now = System.currentTimeMillis();
         for (LabBooking booking : store.dueForCheckIn(now)) {
             try {
@@ -70,12 +101,9 @@ public class BookingJobs {
     }
 
     @Scheduled(fixedDelay = 1500)
-    void recoverPending() {
+    public void recoverPending() {
         long now = System.currentTimeMillis();
-        for (LabSlot slot : slots.hotSlots()) {
-            if (now <= slot.opensAt() || now > slot.endsAt() + 2 * pendingTimeout) {
-                continue;
-            }
+        for (LabSlot slot : slots.activeHotSlots(now, now - 2 * pendingTimeout)) {
             try {
                 for (Command request : stock.stalled(slot.id(), now - pendingTimeout)) {
                     bookings.failStalled(request);
@@ -84,5 +112,12 @@ public class BookingJobs {
                 LOG.debug("热时段 {} 的未确认预占扫描暂时失败", slot.id(), error);
             }
         }
+    }
+
+    private static String truncate(String text, int maxLen) {
+        if (text == null) {
+            return "";
+        }
+        return text.length() <= maxLen ? text : text.substring(0, maxLen);
     }
 }
