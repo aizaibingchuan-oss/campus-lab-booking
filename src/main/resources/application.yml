@@ -1,0 +1,39 @@
+# Spring Boot 启动时会读取此文件。server.port 设置 HTTP 服务监听的端口。
+server:
+  address: ${LAB_PRACTICE_HTTP_ADDRESS:127.0.0.1}
+  port: ${LAB_PRACTICE_HTTP_PORT:18082}
+
+spring:
+  datasource:
+    # 用第 6 步建好的本机练习库。JDBC URL 依次指定主机、端口和数据库。
+    url: ${LAB_PRACTICE_DB_URL:jdbc:mysql://127.0.0.1:13306/campus_lab_booking_practice?sslMode=DISABLED&allowPublicKeyRetrieval=true&connectionTimeZone=UTC}
+    username: ${LAB_PRACTICE_DB_USER:root}
+    password: ${LAB_PRACTICE_DB_PASSWORD:}
+    hikari:
+      maximum-pool-size: 20
+  sql:
+    init:
+      mode: always
+      encoding: UTF-8
+  data:
+    redis:
+      # 连接第 22 步启动的本机 WSL Redis。默认使用 DB 0。
+      host: ${LAB_PRACTICE_REDIS_HOST:127.0.0.1}
+      port: ${LAB_PRACTICE_REDIS_PORT:16380}
+      password: ${LAB_PRACTICE_REDIS_PASSWORD:}
+      # 缓存请求超时后可尽快回源，单位为毫秒。
+      connect-timeout: 400ms
+      timeout: 400ms
+  task:
+    scheduling:
+      pool:
+        size: 3
+
+lab:
+  admin-password: ${LAB_PRACTICE_ADMIN_PASSWORD:}
+  experiments: ${LAB_PRACTICE_EXPERIMENTS:false}
+  pending-timeout-ms: ${LAB_PRACTICE_PENDING_TIMEOUT_MS:120000}
+  mq:
+    enabled: ${LAB_PRACTICE_MQ_ENABLED:false}
+    nameserver: ${LAB_PRACTICE_MQ_NAMESERVER:127.0.0.1:19876}
+    namespace: ${LAB_PRACTICE_MQ_PREFIX:lab-booking-practice}

@@ -1,0 +1,78 @@
+{
+  "runAt": "2026-12-09T17:45:17.692921+08:00",
+  "requests": 100,
+  "capacity": 20,
+  "scenarios": {
+    "cache": {
+      "hits": 1,
+      "redisErrors": 0,
+      "emptyHits": 1,
+      "databaseReads": 3
+    },
+    "normal": {
+      "slot": 37,
+      "httpCodes": {
+        "409": 80,
+        "200": 20
+      },
+      "dbRequestRows": 100,
+      "confirmed": 20,
+      "mysqlRemaining": 0,
+      "redisRemaining": null,
+      "submitP95Ms": 1605.21,
+      "confirmedP95Ms": 337.52
+    },
+    "hot": {
+      "slot": 38,
+      "httpCodes": {
+        "409": 80,
+        "202": 20
+      },
+      "dbRequestRows": 20,
+      "confirmed": 20,
+      "mysqlRemaining": 0,
+      "redisRemaining": 0,
+      "submitP95Ms": 956.41,
+      "confirmedP95Ms": 1292.02
+    },
+    "rocketmq": {
+      "slot": 39,
+      "committedChecks": 1,
+      "commandRedeliveries": 1,
+      "repeatedReleaseEvents": 1,
+      "publishRetries": 2,
+      "mysqlRemainingAfterCancel": 1,
+      "redisRemainingAfterCancel": 1,
+      "bookingRows": 1,
+      "crossUserAccess": "404"
+    },
+    "boundaries": {
+      "normalDuplicateRequests": 2,
+      "normalBookingRowsBeforeRebook": 1,
+      "normalRemainingAfterTwoCancels": 1,
+      "confirmedAfterRebook": 1,
+      "hotWithoutWarmHttp": 503,
+      "hotWithoutWarmRequestRows": 0
+    },
+    "pendingCompensation": {
+      "slot": 42,
+      "status": "FAILED",
+      "reason": "PENDING_TIMEOUT",
+      "mysqlRemaining": 1,
+      "redisRemaining": 1
+    },
+    "attendance": {
+      "slot": 43,
+      "expiredStatus": "NO_SHOW",
+      "replacementStatus": "CHECKED_IN",
+      "mysqlRemaining": 0,
+      "redisRemaining": 0
+    },
+    "redisOutage": {
+      "hotOfflineHttp": 503,
+      "normalOfflineHttp": 200,
+      "detailFallbackDatabaseReads": 1,
+      "hotAfterRestart": "CONFIRMED"
+    }
+  }
+}
